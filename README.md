@@ -1,97 +1,72 @@
-# Two-Stage RAG System for Financial Filing Question Answering
+# FinSage: Dual-Process Cognitive RAG for Financial Auditing
 
-[![DOI](https://zenodo.org/badge/1422538043.svg)](https://doi.org/10.5281/zenodo.23433986)
+A production-structured Python implementation of **Thinking Fast and Slow in Finance**, a dual-process Retrieval-Augmented Generation (RAG) and multi-agent verification architecture benchmarked on **FinanceBench (150 Qs)**.
 
-Research code and evaluation data for the paper **"Selective Escalation for Financial Filing Question Answering: A Cost–Quality Evaluation of a Two-Stage RAG System"** (Muştu & Altun, under review) and the underlying MSc thesis *"Thinking Fast and Slow in Finance: A Dual-Process Retrieval-Augmented Generation Architecture for Automated Financial Document Auditing"* (Boğaziçi University, 2026).
+## Architecture Overview
 
-A single-call extractor (**System 1**) answers a question from retrieved filing context. When it signals insufficient evidence, the question is escalated to a three-agent audit pipeline (**System 2**: Financial Data Extractor → Forensic Auditor → Judger) that can also abstain. The repository contains the code for the retrieval front end, both stages, the cascade, and the evaluation outputs for the 150-question open-source [FinanceBench](https://arxiv.org/abs/2311.11944) sample.
+Inspired by Kahneman's dual-process theory, FinSage balances **latency, unit economics, and numerical reliability** by routing straightforward lookups to a fast single-pass analyst (**System 1**) and escalating uncertain or complex financial queries to a self-correcting multi-agent audit loop (**System 2**).
 
 ```mermaid
 flowchart LR
-    Q[Question + filing] --> R[MinerU parsing, hybrid retrieval, reranker]
-    R --> S1[System 1: single-call extractor]
-    S1 -->|answer| A[Answer returned: 97 / 150]
-    S1 -->|uncertainty phrase detected| S2
-    subgraph S2[System 2: audit pipeline]
-        E[Financial Data Extractor] --> F[Forensic Auditor]
-        F -->|up to 2 corrections| E
-        F --> J[Judger]
-    end
-    S2 --> O[Verified answer or abstention: 53 / 150 escalated]
+    Q[User Query] --> R[Hybrid Retrieval + Financial Reranker<br/>BM25 + Snowflake Dense + HyDE + BGE Reranker]
+    R --> S1[System 1: Fast Financial Analyst]
+    S1 --> G{Confident Answer?}
+    G -- Yes --> Out[Final Verified Answer]
+    G -- "No (IDK / Missing)" --> Ext[System 2: Quantitative Extractor]
+    Ext --> Aud[Forensic Financial Auditor]
+    Aud -- "ERROR (Retry <= 2)" --> Ext
+    Aud -- CLEAN --> Syn[Final QA Synthesizer]
+    Syn --> Out
 ```
 
-## Main results (150 questions)
+## Key Engineering Features
 
-| | System 1 only | System 2 only | Cascade |
-|---|---:|---:|---:|
-| Exact match (EM) | 64 | 71 | 73 |
-| Partial match (PM) | 18 | 21 | 24 |
-| Incorrect | 11 | 21 | 21 |
-| Abstention | 57 | 37 | 32 |
-| Weighted accuracy (EM + 0.5·PM) | 48.7% | 54.3% | 56.7% |
-| Total tokens | 585,356 | 2,056,170 | 1,253,024 |
+- **Layout-Aware SEC Ingestion (`ingestion.py`):** Parses MinerU JSON outputs, converts HTML financial tables into row-oriented semantic text with footnotes, and guarantees persistent document metadata headers across every split chunk.
+- **Financial-Aware Hybrid Retrieval (`retrieval.py`):** Combines separate text (0.4 BM25 / 0.6 Dense) and table (0.7 BM25 / 0.3 Dense) ensembles, qualitative-only HyDE expansion, dynamic cross-encoder `top_n` scaling (`5 -> 10` for ratios/calculations), core financial statement safety nets, and cover-page heuristics (pages 0–4).
+- **Resilient LLM Layer (`llm.py`):** Environment-driven configuration with jittered exponential backoff for transient HTTP 400/429/503 errors and per-call token accounting.
+- **Crash-Safe Benchmarking & Ablations (`pipeline.py`, `scripts/run_benchmark.py`):** Supports System-1-only ablation (`--force-system1`), optional LLM-as-Judge scoring, incremental CSV checkpointing, and automatic Chroma collection teardown.
 
-The cascade escalated 53 of 150 questions. Cascade labels were audited in a validation workbook (8 exact matches downgraded to partial; the 32 abstentions could not be verified). Differences in accuracy lie within the sampling uncertainty of a 150-question benchmark; no significance test was run. Latency was measured in separate, uncontrolled runs and is not a reliable comparison. See the paper for details and limitations.
+## Project Structure
 
-## Repository structure
-
+```text
+.
+├── src/finsage/
+│   ├── config.py        # Typed environment-backed configuration
+│   ├── schemas.py       # Dataclasses for Q&A, LLM responses, and eval logs
+│   ├── prompts.py       # Decoupled prompt templates (HyDE, S1, S2, Judge)
+│   ├── llm.py           # Retry-wrapped LLM client with token accounting
+│   ├── ingestion.py     # MinerU JSON parser, table serializer, header-preserving splitter
+│   ├── retrieval.py     # Hybrid BM25+Chroma index, HyDE, FinancialReranker
+│   ├── agents.py        # System 1 & System 2 (Extractor -> Auditor -> Synthesizer)
+│   ├── evaluator.py     # LLM-as-Judge scorer and summary metrics
+│   └── pipeline.py      # End-to-end orchestrator with crash-safe checkpointing
+├── scripts/
+│   └── run_benchmark.py # CLI entrypoint for FinanceBench evaluation
+├── tests/
+│   └── test_core.py     # Deterministic unit tests (pytest)
+├── pyproject.toml
+├── requirements.txt
+└── .env.example
 ```
-code/   Pipeline code: code notebook
-data/   Per-question outputs of the three configurations, necessary json files
-```
 
-## Method summary
-
-- **Parsing:** filings are split into 30-page blocks and parsed with [MinerU](https://github.com/opendatalab/MinerU). Each text, list or table block becomes one retrieval unit. Tables are parsed into data frames and serialised row by row (`- <row label>: [<column header>: <value>] | ...`), with caption and footnotes. Every unit is prefixed with a `Company / Year / Report` header.
-- **Retrieval:** per filing, separate text and table collections in in-memory ChromaDB (`BAAI/bge-small-en-v1.5`). BM25 + dense ensemble (20 candidates each; weights 0.4/0.6 for text, 0.7/0.3 for tables), re-ranked with `BAAI/bge-reranker-v2-m3` (top 5 for direct look-ups, top 10 for ratio / multi-step questions). Query-conditional HyDE for qualitative questions. Cover pages (0–4) and the primary financial statements are always injected.
-- **Generator:** `qwen/qwen-2.5-72b-instruct` through the [OpenRouter](https://openrouter.ai) API, temperature 0, at most 2,000 new tokens per call. All stages use the same model; they differ only in prompts and pipeline logic.
-- **Escalation rule:** System 1 is prompted to answer `INSUFFICIENT DATA` when evidence is incomplete or a multi-step calculation is needed. The cascade escalates when the response contains, case-insensitively, any of 11 uncertainty phrases (see `IDK_PHRASES` in the code). Routing is a fixed rule, not an agent decision.
-- **System 2:** Extractor → Auditor loop (at most two correction cycles) → Judger. Prompts for all agents are in Appendix A of the paper.
-- **Outcome labels:** EM, PM, INC (incorrect), ABS (abstention; labelled "Correct Rejection" in the thesis and system outputs, which records the decision, not its correctness).
-
-## Setup
+## Quickstart
 
 ```bash
-git clone https://github.com/snnmst/two-stage-rag-system.git
-cd two-stage-rag-system
-pip install -r requirements.txt      
-cp .env.example .env                 # then add your OpenRouter API key
+# 1. Create virtual environment & install package in editable mode
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+# 2. Configure API credentials
+cp .env.example .env
+# Edit .env and set OPENROUTER_API_KEY
+
+# 3. Run unit tests
+pytest
+
+# 4. Run full S1 + S2 cascade benchmark
+python scripts/run_benchmark.py --data-dir ./data --output ./outputs/finsage_cascade.csv
+
+# 5. Run System-1-only ablation baseline
+python scripts/run_benchmark.py --data-dir ./data --force-system1 --output ./outputs/finsage_s1_ablation.csv
 ```
-
-
-## Reproducibility notes
-
-- Inference is hosted. No OpenRouter provider preference was set, so the upstream provider, its quantisation and its load were not controlled, and results are not guaranteed to be bit-for-bit reproducible even at temperature 0. Record the run date when re-running.
-- Token counts are the prompt + completion tokens reported by the API for the System 1 / System 2 generation calls. HyDE calls are not included, and a response without usage metadata counts as zero.
-- Prompts, the uncertainty-phrase list and answer post-processing were refined during development on the same benchmark; reported figures may be optimistic for unseen questions.
-- Labels were produced with rule-based checks, cross-validated with two LLM assistants, and reviewed item by item by the first author.
-
-## Data and licensing
-
-- Code: MIT License (see `LICENSE`).
-- `data/` contains the outputs and annotations produced in this study. FinanceBench questions, reference answers and source filings remain under their original terms; please check the FinanceBench license before redistributing them. 
-
-## How to cite
-
-If you use this repository, please cite the archived release (see `CITATION.cff`) and the paper once published:
-
-```bibtex
-@software{mustu_two_stage_rag_2026,
-  author    = {Mu{\c{s}}tu, Sinan and Altun, H{\"u}seyin Oktay},
-  title     = {Two-Stage RAG System for Financial Filing Question Answering},
-  year      = {2026},
-  publisher = {Zenodo},
-  version   = {v1.0.0},
-  doi       = {10.5281/zenodo.23433987},   
-  url       = {https://github.com/snnmst/two-stage-rag-system}
-}
-```
-
-## Authors
-
-- Sinan Muştu ([ORCID 0009-0001-3051-4067](https://orcid.org/0009-0001-3051-4067)), Boğaziçi University, Institute for Data Science and Artificial Intelligence
-- Hüseyin Oktay Altun ([ORCID 0000-0002-8875-6878](https://orcid.org/0000-0002-8875-6878)), Boğaziçi University, Institute for Data Science and Artificial Intelligence
-
-## AI-assistance disclosure
-
-Large language model assistants (including Claude, Gemini and ChatGPT) were used for code scaffolding and drafting. All assistant output was reviewed, verified and, where appropriate, rewritten by the authors, who take full responsibility for the work.
